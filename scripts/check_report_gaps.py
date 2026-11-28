@@ -39,14 +39,26 @@ DEFAULT_START = "2026-07-02"  # 이 파이프라인이 실제로 데이터를 �
 
 
 def fetch_existing_daily_dates() -> set:
+    # Supabase REST(PostgREST)는 기본적으로 한 번에 최대 1000행만 돌려준다(Content-Range
+    # 헤더로 확인됨). 날짜 10개씩*거래일 수가 1000행을 넘기면(2026-11-27 사고로 실제 확인)
+    # 가장 최근 날짜들이 조용히 잘려나가 "공백"으로 오탐된다. 끝까지 모두 읽을 때까지 반복한다.
     url = os.environ["SUPABASE_URL"]
     key = os.environ["SUPABASE_SERVICE_ROLE_KEY"]
-    r = requests.get(
-        f"{url}/rest/v1/daily_gainers?select=trade_date&report_type=eq.daily&order=trade_date.asc",
-        headers={"apikey": key, "Authorization": f"Bearer {key}"}, timeout=30,
-    )
-    r.raise_for_status()
-    return {row["trade_date"] for row in r.json()}
+    headers = {"apikey": key, "Authorization": f"Bearer {key}"}
+    dates, offset, page = set(), 0, 1000
+    while True:
+        r = requests.get(
+            f"{url}/rest/v1/daily_gainers?select=trade_date&report_type=eq.daily&order=trade_date.asc",
+            headers={**headers, "Range-Unit": "items", "Range": f"{offset}-{offset + page - 1}"},
+            timeout=30,
+        )
+        r.raise_for_status()
+        rows = r.json()
+        if not rows:
+            break
+        dates.update(row["trade_date"] for row in rows)
+        offset += len(rows)
+    return dates
 
 
 def find_gaps(start_date: str, end_date: str, existing: set) -> list[str]:
