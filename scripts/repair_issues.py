@@ -97,8 +97,11 @@ def log_repair(pipeline: str, trade_date: str | None, issue: str, action: str, s
 # ── 1) 날짜 공백/건수 부족 ────────────────────────────────────────────────
 
 def find_date_gaps(start_date: str, end_date: str) -> list[str]:
+    # 날짜 필터 없이 전체를 가져오면 Supabase REST 기본 1000행 제한에 걸려 최근
+    # 날짜가 잘려 "공백"으로 오탐된다(check_report_gaps.py와 같은 버그, 2026-11-28
+    # 확인). start_date 이후만 보면 되므로 서버에서 아예 좁혀서 가져온다.
     existing = {row["trade_date"] for row in sb_get(
-        "daily_gainers", "select=trade_date&report_type=eq.daily&order=trade_date.asc")}
+        "daily_gainers", f"select=trade_date&report_type=eq.daily&trade_date=gte.{start_date}")}
     gaps = []
     d = datetime.strptime(start_date, "%Y-%m-%d").date()
     end = datetime.strptime(end_date, "%Y-%m-%d").date()
