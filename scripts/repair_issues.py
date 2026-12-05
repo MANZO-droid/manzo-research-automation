@@ -18,10 +18,11 @@
      비면(=진짜 뉴스가 없는 경우와 구분 불가) 고치지 않고 alert_only로 남긴다
      (없는 사실을 지어내지 않기 위함).
   4. 재무정보(financials)가 비어있는 행(daily/weekly 모두) - 네이버 재무 API
-     재조회 1회. 신규상장 직후라 네이버가 아직 실제 발표 실적을 안 올려놓은
-     경우가 있다(2026-10-31 멜콘 사례 - 상장은 인텔리빅스보다 빨랐는데도
-     네이버 쪽 반영이 늦었음). 그래도 비면 alert_only로 남기고, 네이버가
-     나중에 채워 넣으면 다음 실행 때 자동으로 따라잡는다.
+     재조회 1회. 값이 실제로 없는 경우(공시 미제출 등으로 매출액·영업이익 칸이
+     "-"이거나 표 자체가 없는 경우 - 예: 2026-11-26 아리바이오랩 261780)는
+     회장님 지시(2026-12-06 "값을 찾을 수 없는거라면 그냥 넘어가도록")대로
+     오류·경고로 남기지 않고 정상 스킵([OK] financials_skip)으로 처리한다.
+     네이버 API 장애·네트워크 오류처럼 실제로 실패한 경우만 FAIL로 남긴다.
 
 자동으로 고치지 않는 것(알림만): 위 재시도로도 안 풀리는 것, market_scope
 (자체 공백 연장 로직이 따로 있어 겹치지 않게 제외).
@@ -29,10 +30,11 @@
 종료 코드(2026-11-16 정리): 실제 예외·오류·미해결 장애가 남아 있으면 1
 (기존 report-gap-check와 같은 방식으로 GitHub Actions가 실패 표시 → 저장소
 소유자 이메일 알림), 전부 해결되거나 애초에 이슈가 없으면 0.
-alert_only(진짜 뉴스가 없는 경우·네이버에 아직 실적이 안 올라온 경우처럼
-예상 가능한 미반영 상태)만 남은 경우는 repair_log에 그대로 기록하고 0으로
-정상 종료한다 - 이 상태는 매일 다시 확인될 뿐 사람이 조치할 일이 없으므로
-실패 메일을 보내지 않는다.
+alert_only(진짜 뉴스가 없는 경우처럼 예상 가능한 미반영 상태)만 남은
+경우는 repair_log에 그대로 기록하고 0으로 정상 종료한다 - 이 상태는 매일
+다시 확인될 뿐 사람이 조치할 일이 없으므로 실패 메일을 보내지 않는다.
+재무정보가 원래 없는 종목(공시 미제출 등)은 alert_only조차 남기지 않고
+financials_skip(성공)으로 처리해 요약에도 "OK"로만 나온다(2026-12-06).
 
 필요 환경변수 (.env.local): SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, KRX_OPENAPI_KEY,
 GROQ_API_KEY(재시도용 - 정규 자동화와 같은 provider를 기본으로 쓴다)
@@ -40,13 +42,14 @@ GROQ_API_KEY(재시도용 - 정규 자동화와 같은 provider를 기본으로 
 import os, sys
 from collections import namedtuple
 from datetime import datetime, timedelta
+from urllib.parse import quote
 
 import requests
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from collect_gainers import (  # noqa: E402
     load_env, classify_excluded, fetch_ohlcv, calc_technicals, calc_ma_lines,
-    fetch_stock_news_staged, news_to_dicts, analyze_stock, fetch_financials, KST,
+    fetch_stock_news_staged, news_to_dicts, analyze_stock, fetch_financials_detail, KST,
 )
 from krx_calendar import is_trading_day  # noqa: E402
 from backfill_krx_historical import backfill_date  # noqa: E402
@@ -67,15 +70,53 @@ def sb_get(table: str, query: str) -> list:
     return r.json()
 
 
-def sb_patch_rows(table: str, rows: list, on_conflict: str):
+def sb_patch_rows(table: str, rows: list, key_columns: str):
+    """이미 존재하는 행의 일부 컬럼만 갱신한다(유일키 컬럼은 필터로 뺀다).
+
+    2026-12-06 교체: 예전에는 POST upsert(on_conflict=..., Prefer: resolution=
+    merge-duplicates)로 보냈는데, 이 프로젝트의 Supabase에서는 기존 행을 찾지
+    못하고 새 행을 만들려다 NOT NULL 위반으로 400 Bad Request가 났다. 그래서
+    네이버에서 재무정보를 실제로 받아온 날에도 저장이 실패해 자동 이슈 수리가
+    FAIL로 끝났다(2026-12-04·12-05 run, repair_log에 하나에어로 271160 행의
+    "400 Client Error ... daily_gainers?on_conflict=..." 기록). 같은 저장소의
+    fix_investor_netbuy.py가 2026-08-08에 같은 문제를 겪고 필터 기반 PATCH로
+    우회해 둔 것이 있어, 이 함수도 PATCH로 바꿨다 - PATCH는 INSERT를 시도하지
+    않으므로 이 문제가 생기지 않는다. 대상 행이 없으면 조용히 0건이 되므로
+    그 때는 실패로 올려 호출부가 장애로 남기게 한다.
+    """
+    if not rows:
+        return
+    url = os.environ["SUPABASE_URL"]
+    key = os.environ["SUPABASE_SERVICE_ROLE_KEY"]
+    keys = [k.strip() for k in key_columns.split(",") if k.strip()]
+    for row in rows:
+        missing = [k for k in keys if k not in row]
+        if missing:
+            raise ValueError(f"유일키 컬럼 누락: {missing} ({table})")
+        query = "&".join(f"{k}=eq.{quote(str(row[k]), safe='')}" for k in keys)
+        body = {k: v for k, v in row.items() if k not in keys}
+        r = requests.patch(
+            f"{url}/rest/v1/{table}?{query}",
+            headers={"apikey": key, "Authorization": f"Bearer {key}", "Content-Type": "application/json",
+                     "Prefer": "return=representation"},
+            json=body, timeout=30,
+        )
+        if not r.ok:
+            raise RuntimeError(f"PATCH 실패 {r.status_code}: {r.text[:300]}")
+        if not r.json():
+            raise RuntimeError(f"갱신할 행이 없습니다({table} {query})")
+
+
+def sb_insert_rows(table: str, rows: list):
+    """새 기록을 추가한다(repair_log처럼 id bigserial 자동 증가 표 전용)."""
     if not rows:
         return
     url = os.environ["SUPABASE_URL"]
     key = os.environ["SUPABASE_SERVICE_ROLE_KEY"]
     r = requests.post(
-        f"{url}/rest/v1/{table}?on_conflict={on_conflict}",
+        f"{url}/rest/v1/{table}",
         headers={"apikey": key, "Authorization": f"Bearer {key}", "Content-Type": "application/json",
-                 "Prefer": "resolution=merge-duplicates,return=minimal"},
+                 "Prefer": "return=minimal"},
         json=rows, timeout=30,
     )
     r.raise_for_status()
@@ -87,7 +128,7 @@ def log_repair(pipeline: str, trade_date: str | None, issue: str, action: str, s
         "success": success, "detail": detail or {}, "checked_at": datetime.now(KST).isoformat(),
     }
     try:
-        sb_patch_rows("repair_log", [row], "id")  # id는 bigserial이라 실제 충돌 없이 항상 insert됨
+        sb_insert_rows("repair_log", [row])
     except Exception as e:
         print(f"  [repair_log 기록 오류] {e}")
     tag = "OK" if success else ("ALERT" if action == "alert_only" else "FAIL")
@@ -255,7 +296,15 @@ def find_empty_financials_rows(days: int) -> list[dict]:
 
 
 def repair_empty_financials() -> RepairOutcome:
-    """재조회로 채우면 해결, 네이버에 아직 실적이 없으면 alert_only(로그만), 예외는 장애."""
+    """재조회로 채우면 해결, 값이 원래 없는 종목(공시 미제출 등)은 정상 스킵,
+    네이버 API 장애나 저장 실패만 실패(FAIL)로 남긴다.
+
+    2026-12-06 회장님 지시: "아리바이오 재무정보 오류는 값을 찾을 수 없는
+    거라면 그냥 넘어가도록 해줘. 그들이 공시를 안해서 그래" - 그래서
+    fetch_financials_detail()이 돌려주는 status로 구분한다.
+      empty → alert_only가 아니라 [OK] financials_skip (경고도 실패도 아님)
+      error → 실제 장애이므로 FAIL(종료 코드 1)
+    """
     rows = find_empty_financials_rows(LOOKBACK_DAYS)
     if not rows:
         return RepairOutcome(True, 0)
@@ -264,22 +313,39 @@ def repair_empty_financials() -> RepairOutcome:
     for r in rows:
         date_str, ticker, name, report_type = r["trade_date"], r["ticker"], r["name"], r["report_type"]
         try:
-            fin = fetch_financials(ticker)
-            if fin:
-                sb_patch_rows("daily_gainers", [{
-                    "trade_date": date_str, "rank": r["rank"], "report_type": report_type,
-                    "financials": fin, "updated_at": datetime.now(KST).isoformat(),
-                }], "trade_date,rank,report_type")
-                log_repair("gainers", date_str, f"{name} 재무정보 공란", "financials_retry", True,
-                          {"ticker": ticker})
-            else:
-                # 네이버에 아직 실제 발표 실적이 없는 경우(신규상장 등)와 구분이 안
-                # 되므로 값을 지어내지 않는다 - 네이버가 올리면 다음 실행 때 채워진다.
-                log_repair("gainers", date_str, f"{name} 재무정보 공란", "alert_only", False,
-                          {"ticker": ticker, "note": "네이버에 아직 실제 발표 실적 없음 - 올라오면 다음 실행 때 자동 반영"})
-                alerts += 1
+            fin, status, error = fetch_financials_detail(ticker)
         except Exception as e:
-            # 네이버 조회 자체가 터진 경우는 실제 장애로 본다(종료 코드 1).
+            # 재조회 자체가 터진 경우(네트워크·API 오류 등)는 실제 장애로 본다.
+            log_repair("gainers", date_str, f"{name} 재무정보 공란", "financials_retry", False,
+                      {"ticker": ticker, "error": str(e)})
+            hard_ok = False
+            continue
+
+        if status == "error":
+            # 조회는 갔는데 실패한 경우(타임아웃·5xx·응답 형식 이상) - 일시 장애일 수
+            # 있으니 다음 실행에서 재시도하라고 실패로 남긴다.
+            log_repair("gainers", date_str, f"{name} 재무정보 공란", "financials_retry", False,
+                      {"ticker": ticker, "error": error or "네이버 재무 API 조회 실패"})
+            hard_ok = False
+            continue
+
+        if status == "empty" or not fin:
+            # 공시를 안 했거나 네이버에 아직 실적이 올라오지 않아 값 자체가 없는 경우.
+            # 고칠 것이없고 사람이 조치할 일도 아니므로 오류·경고 없이 정상 스킵한다
+            # (2026-12-06 사용자 지시). 나중에 값이 올라오면 다음 실행에서 채워진다.
+            log_repair("gainers", date_str, f"{name} 재무정보 공란", "financials_skip", True,
+                      {"ticker": ticker, "note": "공시/실적 데이터 없음 - 정상 스킵(값이 생기면 다음 실행에서 자동 반영)"})
+            continue
+
+        try:
+            sb_patch_rows("daily_gainers", [{
+                "trade_date": date_str, "rank": r["rank"], "report_type": report_type,
+                "financials": fin, "updated_at": datetime.now(KST).isoformat(),
+            }], "trade_date,rank,report_type")
+            log_repair("gainers", date_str, f"{name} 재무정보 공란", "financials_retry", True,
+                      {"ticker": ticker})
+        except Exception as e:
+            # 값은 받아왔는데 저장(PATCH)이 실패한 경우는 실제 장애다.
             log_repair("gainers", date_str, f"{name} 재무정보 공란", "financials_retry", False,
                       {"ticker": ticker, "error": str(e)})
             hard_ok = False

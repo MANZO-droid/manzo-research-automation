@@ -138,29 +138,66 @@ class TestEmptyAnalysisRepair(unittest.TestCase):
 
 
 class TestEmptyFinancialsRepair(unittest.TestCase):
-    def test_naver_has_no_data_is_alert_only(self):
+    def test_no_disclosure_data_is_skipped_ok(self):
+        """공시 미제출 등으로 값이 원래 없으면(아리바이오랩류) 경고·실패 없이 정상 스킵."""
         logs = LogRecorder()
         with mock.patch.object(ri, "find_empty_financials_rows", return_value=[dict(FIN_ROW)]), \
                 mock.patch.object(ri, "log_repair", logs), \
-                mock.patch.object(ri, "fetch_financials", lambda *a, **k: None):
+                mock.patch.object(ri, "fetch_financials_detail", lambda *a, **k: ({}, "empty", "")):
             out = ri.repair_empty_financials()
         self.assertTrue(out.hard_ok)
-        self.assertEqual(out.alerts, 1)
-        self.assertEqual(logs.actions(), ["alert_only"])
+        self.assertEqual(out.alerts, 0)
+        self.assertEqual(logs.actions(), ["financials_skip"])
+        self.assertTrue(logs.calls[0]["success"])
+
+    def test_api_error_is_hard_failure(self):
+        """조회 자체가 실패한 경우(네트워크·5xx)는 실제 장애로 남긴다."""
+        logs = LogRecorder()
+        with mock.patch.object(ri, "find_empty_financials_rows", return_value=[dict(FIN_ROW)]), \
+                mock.patch.object(ri, "log_repair", logs), \
+                mock.patch.object(ri, "fetch_financials_detail",
+                                  lambda *a, **k: ({}, "error", "503 Service Unavailable")):
+            out = ri.repair_empty_financials()
+        self.assertFalse(out.hard_ok)
+        self.assertEqual(out.alerts, 0)
+        self.assertEqual(logs.actions(), ["financials_retry"])
+        self.assertFalse(logs.calls[0]["success"])
+        self.assertIn("503", logs.calls[0]["detail"]["error"])
 
     def test_filled_financials_is_success(self):
         logs = LogRecorder()
         with mock.patch.object(ri, "find_empty_financials_rows", return_value=[dict(FIN_ROW)]), \
                 mock.patch.object(ri, "log_repair", logs), \
-                mock.patch.object(ri, "sb_patch_rows"), \
-                mock.patch.object(ri, "fetch_financials", lambda *a, **k: {"per": 10.0}):
+                mock.patch.object(ri, "sb_patch_rows") as patch_rows, \
+                mock.patch.object(ri, "fetch_financials_detail",
+                                  lambda *a, **k: ({"per": 10.0}, "ok", "")):
             out = ri.repair_empty_financials()
         self.assertTrue(out.hard_ok)
         self.assertEqual(out.alerts, 0)
         self.assertEqual(logs.actions(), ["financials_retry"])
         self.assertTrue(logs.calls[0]["success"])
+        self.assertEqual(patch_rows.call_args[0][2], "trade_date,rank,report_type")
+        self.assertEqual(patch_rows.call_args[0][1][0]["financials"], {"per": 10.0})
 
-    def test_exception_is_hard_failure(self):
+    def test_save_failure_is_hard_failure(self):
+        """값은 받아왔는데 저장(PATCH)이 실패하면(하나에어로 400 사례) 실패로 남긴다."""
+        logs = LogRecorder()
+
+        def boom(*a, **k):
+            raise RuntimeError("PATCH 실패 400: Bad Request")
+
+        with mock.patch.object(ri, "find_empty_financials_rows", return_value=[dict(FIN_ROW)]), \
+                mock.patch.object(ri, "log_repair", logs), \
+                mock.patch.object(ri, "sb_patch_rows", boom), \
+                mock.patch.object(ri, "fetch_financials_detail",
+                                  lambda *a, **k: ({"per": 10.0}, "ok", "")):
+            out = ri.repair_empty_financials()
+        self.assertFalse(out.hard_ok)
+        self.assertEqual(logs.actions(), ["financials_retry"])
+        self.assertFalse(logs.calls[0]["success"])
+        self.assertIn("400", logs.calls[0]["detail"]["error"])
+
+    def test_fetcher_exception_is_hard_failure(self):
         logs = LogRecorder()
 
         def boom(*a, **k):
@@ -168,12 +205,64 @@ class TestEmptyFinancialsRepair(unittest.TestCase):
 
         with mock.patch.object(ri, "find_empty_financials_rows", return_value=[dict(FIN_ROW)]), \
                 mock.patch.object(ri, "log_repair", logs), \
-                mock.patch.object(ri, "fetch_financials", boom):
+                mock.patch.object(ri, "fetch_financials_detail", boom):
             out = ri.repair_empty_financials()
         self.assertFalse(out.hard_ok)
         self.assertEqual(out.alerts, 0)
         self.assertEqual(logs.actions(), ["financials_retry"])
         self.assertFalse(logs.calls[0]["success"])
+
+
+class TestSupabaseWrites(unittest.TestCase):
+    """sb_patch_rows는 POST upsert 대신 유일키 필터 PATCH를 쓰는지 확인한다."""
+
+    def test_patch_uses_filters_and_leaves_key_columns_out_of_body(self):
+        resp = mock.Mock(ok=True, status_code=200)
+        resp.json.return_value = [{"trade_date": "2026-12-01"}]
+        with mock.patch.dict(os.environ, ENV), \
+                mock.patch.object(ri.requests, "patch", return_value=resp) as patch:
+            ri.sb_patch_rows("daily_gainers", [{
+                "trade_date": "2026-12-01", "rank": 2, "report_type": "daily",
+                "financials": {"revenue": 10100000000},
+            }], "trade_date,rank,report_type")
+        url = patch.call_args[0][0]
+        self.assertIn("trade_date=eq.2026-12-01", url)
+        self.assertIn("rank=eq.2", url)
+        self.assertIn("report_type=eq.daily", url)
+        self.assertNotIn("on_conflict", url)
+        body = patch.call_args[1]["json"]
+        self.assertEqual(set(body), {"financials"})
+
+    def test_patch_with_no_target_row_raises(self):
+        resp = mock.Mock(ok=True, status_code=200)
+        resp.json.return_value = []
+        with mock.patch.dict(os.environ, ENV), \
+                mock.patch.object(ri.requests, "patch", return_value=resp):
+            with self.assertRaises(RuntimeError):
+                ri.sb_patch_rows("daily_gainers", [{
+                    "trade_date": "2026-12-01", "rank": 2, "report_type": "daily",
+                    "financials": {},
+                }], "trade_date,rank,report_type")
+
+    def test_patch_error_response_raises(self):
+        resp = mock.Mock(ok=False, status_code=400, text="bad request")
+        with mock.patch.dict(os.environ, ENV), \
+                mock.patch.object(ri.requests, "patch", return_value=resp):
+            with self.assertRaises(RuntimeError) as cm:
+                ri.sb_patch_rows("daily_gainers", [{
+                    "trade_date": "2026-12-01", "rank": 2, "report_type": "daily",
+                }], "trade_date,rank,report_type")
+        self.assertIn("400", str(cm.exception))
+
+    def test_log_repair_inserts_into_repair_log(self):
+        """repair_log는 id bigserial 표이므로 PATCH가 아니라 INSERT로 남긴다."""
+        resp = mock.Mock(ok=True, status_code=201)
+        with mock.patch.dict(os.environ, ENV), \
+                mock.patch.object(ri.requests, "post", return_value=resp) as post, \
+                redirect_stdout(StringIO()):
+            ri.log_repair("gainers", "2026-12-01", "하나에어로 재무정보 공란", "financials_skip", True)
+        self.assertIn("repair_log", post.call_args[0][0])
+        self.assertNotIn("on_conflict", post.call_args[0][0])
 
 
 class TestGapsAndRules(unittest.TestCase):

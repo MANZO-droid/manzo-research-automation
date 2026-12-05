@@ -598,9 +598,22 @@ def fetch_company_overview(ticker: str) -> str:
 
 # ─── 재무 정보(기업실적분석) ──────────────────────────────────────────────────
 
-def fetch_financials(ticker: str) -> dict:
+def fetch_financials_detail(ticker: str) -> tuple[dict, str, str]:
     """가장 최근 실제 발표된 분기 실적(컨센서스/추정치 제외)을 읽어온다.
     매출증가율은 같은 분기 전년동기 대비.
+
+    돌려주는 값: (financials, status, error)
+      status='ok'    - 값을 찾음(financials가 채워짐)
+      status='empty' - 조회는 됐지만 값이 없음. 공시를 안 했거나(예: 아리바이오랩
+                       261780 - 최근 분기 매출액 칸이 전부 "-") 네이버에 아직 실제
+                       발표 실적이 안 올라온 경우다. 일시적 장애가 아니라 그 종목에
+                       값이 원래 없는 상태이므로, 호출부는 장애로 다루지 않는다.
+      status='error' - 네트워크·API 오류·응답 형식 이상 등 실제 장애(error에 메시지).
+
+    2026-12-06 분리: 예전에는 모든 예외를 삼키고 {}만 돌려줘서 "공시 없음"과
+    "네이버 API 장애"를 구분할 수 없었다(자동 이슈 수리에서 공시를 안 한 종목이
+    매일 경고(alert_only)로 남던 원인 - 회장님 지시로 값이 없으면 넘어가게 수정).
+    값만 필요한 기존 호출부는 아래 fetch_financials()를 그대로 쓰면 된다.
 
     2026-09-17 교체: 기존 소스이던 finance.naver.com/item/main.naver의
     "기업실적분석" 표가 이 세션에서 반복된 것과 같은 Next.js SPA 개편으로
@@ -614,13 +627,15 @@ def fetch_financials(ticker: str) -> dict:
             f"https://m.stock.naver.com/api/stock/{ticker}/finance/quarter",
             headers=HEADERS, timeout=10,
         )
+        if r.status_code == 404:  # 상장폐지·미등록 등 - 조회는 됐지만 값이 없는 상태
+            return {}, "empty", ""
         r.raise_for_status()
         info = r.json().get("financeInfo") or {}
         periods = info.get("trTitleList") or []
         row_list = info.get("rowList") or []
         rows = {row["title"]: row.get("columns", {}) for row in row_list}
         if not periods or not rows:
-            return {}
+            return {}, "empty", ""
 
         def num(label, key):
             cell = rows.get(label, {}).get(key)
@@ -638,14 +653,15 @@ def fetch_financials(ticker: str) -> dict:
                 idx = i
                 break
         if idx is None:
-            return {}
+            return {}, "empty", ""
 
         key = periods[idx]["key"]
         revenue = num("매출액", key)
         operating_profit = num("영업이익", key)
         operating_margin = num("영업이익률", key)
         if revenue is None or operating_profit is None:
-            return {}
+            # 공시를 안 했거나 네이버에 아직 실적이 안 올라온 경우(예: 아리바이오랩).
+            return {}, "empty", ""
 
         # 전년동기(4분기 전) 매출액으로 YoY 매출증가율 계산
         revenue_growth = None
@@ -665,10 +681,15 @@ def fetch_financials(ticker: str) -> dict:
             "operatingProfit": int(operating_profit * 1e8),
             "operatingMargin": operating_margin,
             "revenueGrowth": revenue_growth,
-        }
+        }, "ok", ""
     except Exception as e:
         print(f"    [재무정보 수집 오류] {ticker}: {e}")
-        return {}
+        return {}, "error", str(e)
+
+
+def fetch_financials(ticker: str) -> dict:
+    """재무정보 값만 필요한 기존 호출부용 래퍼. 값이 없거나 오류면 {}. """
+    return fetch_financials_detail(ticker)[0]
 
 
 # ─── OHLCV + 기술적 지표 ─────────────────────────────────────────────────────
