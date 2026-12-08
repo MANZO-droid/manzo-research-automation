@@ -322,6 +322,19 @@ def resolve_pick_date(date_arg=None, now=None):
     return date_arg or default_pick_date(now)
 
 
+# ─── 진단용 읽기(발송과 무관) ─────────────────────────────────────────────────────────
+def published_note(db, today):
+    """기준일 today 자료가 없을 때 로그·알림에 붙일 한 줄. 가장 최근에 게시된 기준일과 그 날짜의 발송 기록 건수만 센다.
+    이 저장소 로그는 공개라서 회원 이메일·종목은 담지 않는다(개수만)."""
+    latest = db.get("member_daily_picks", {"select": "pick_date", "pick_date": f"lte.{today}",
+                                          "order": "pick_date.desc", "limit": "1"})
+    if not latest:
+        return "게시된 기준일 자료가 아직 없습니다"
+    latest_date = str(latest[0].get("pick_date"))
+    sent = db.get("member_daily_mail_log", {"select": "user_id", "send_date": f"eq.{latest_date}", "status": "eq.sent"})
+    return f"최근 게시 기준일은 {latest_date}, 그 날짜 발송 기록 {len(sent)}건입니다"
+
+
 # ─── 실행 ─────────────────────────────────────────────────────────────────────────
 def run(db, sender, make_report, today, now=None, env=None, admin_email=None, send=True, is_trading_day=None, log=print):
     """오늘 자 일일 메일을 만든다. send=False 면 발송·기록 없이 첫 대상 한 명의 메일을 돌려준다(미리보기).
@@ -340,15 +353,21 @@ def run(db, sender, make_report, today, now=None, env=None, admin_email=None, se
             except Exception as ex:                      # 알림 실패가 본 작업을 막지 않는다
                 log(f"[알림 실패] {type(ex).__name__}")
 
+    log(f"[기준일] {today}")                          # 실행이 어느 날짜를 기준일로 잡았는지 로그에 남긴다(공개 로그, 날짜만)
     if not is_trading_day(today):
         out["status"] = "not_trading_day"
-        log("[발송 안 함] 오늘은 거래일이 아닙니다")
+        log(f"[발송 안 함] {today} 은 거래일이 아닙니다")
         return out
     rows = db.get("member_daily_picks", {"select": "*", "pick_date": f"eq.{today}", "order": "rank.asc"})
     if not rows:
         out["status"] = "no_data"
-        log("[발송 안 함] 오늘 기준일 자료가 없습니다")
-        alert(f"오늘({today}) 기준일의 조건 검색 자료가 없어 일일 메일을 보내지 않았습니다(PC 게시 실패일 수 있습니다).")
+        try:
+            note = published_note(db, today)
+        except Exception as ex:                       # 진단 조회 실패가 알림을 막지 않는다
+            note = f"최근 게시 기준일 확인 실패({type(ex).__name__})"
+        log(f"[발송 안 함] 기준일 {today} 자료가 없습니다 — {note}")
+        alert(f"기준일 {today} 의 조건 검색 자료가 없어 일일 메일을 보내지 않았습니다. {note}. "
+              f"장 마감 전이거나 PC 게시가 늦은 경우일 수 있습니다.")
         return out
     picks = [pick_view(r) for r in rows]
 
@@ -361,6 +380,7 @@ def run(db, sender, make_report, today, now=None, env=None, admin_email=None, se
     log(f"[대상] 동의 {len(consent)}명 중 발송 대상 {len(recipients)}명")
     if not recipients:
         out["status"] = "no_recipients"
+        log("[발송 안 함] 발송 대상이 0명입니다(수신 동의·단계 제한 변수 확인)")
         return out
     uids = [u for u, _ in recipients]
 
@@ -393,10 +413,11 @@ def run(db, sender, make_report, today, now=None, env=None, admin_email=None, se
                 reports[code] = None
         return reports[code]
 
-    log_rows = []
+    log_rows, skipped_already = [], 0
     for uid, email in recipients:
         if uid in already:
             out["skipped"] += 1
+            skipped_already += 1
             continue
         try:
             if not email:
@@ -427,6 +448,8 @@ def run(db, sender, make_report, today, now=None, env=None, admin_email=None, se
             if send:
                 log_rows.append({"user_id": uid, "send_date": today, "status": "error", "holdings_count": 0,
                                  "sent_at": None, "error_message": _short(ex)})
+    if skipped_already:                               # 왜 건너뛰었는지 로그에 한 줄 남긴다(개수만)
+        log(f"[건너뜀] {today} 발송 기록이 이미 있어 {skipped_already}명 건너뜀")
     if send and log_rows:
         db.upsert("member_daily_mail_log", log_rows, "user_id,send_date")
     if out["error"]:

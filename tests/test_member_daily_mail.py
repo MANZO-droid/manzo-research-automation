@@ -39,9 +39,19 @@ class FakeDb:
             if v.startswith("eq."):
                 want = v[3:]
                 rows = [r for r in rows if str(r.get(k)).lower() == want.lower()]
+            elif v.startswith("lte."):
+                want = v[4:]
+                rows = [r for r in rows if str(r.get(k)) <= want]
             elif v.startswith("in.("):
                 allowed = set(v[4:-1].split(","))
                 rows = [r for r in rows if str(r.get(k)) in allowed]
+        order = params.get("order")
+        if order:
+            col, _, direction = order.partition(".")
+            rows = sorted(rows, key=lambda r: str(r.get(col)), reverse=(direction == "desc"))
+        limit = str(params.get("limit") or "")
+        if limit.isdigit():
+            rows = rows[:int(limit)]
         return rows
 
     def upsert(self, table, rows, on_conflict):
@@ -89,8 +99,9 @@ EMAILS = {"u1": "one@example.com", "u2": "two@example.com", "u3": "three@example
 RELEASE = {"MEMBER_DAILY_RELEASE_ALL": "yes"}
 
 
-def go(db, sender, env=RELEASE, send=True, trading=True, admin="admin@example.com", make=fake_report):
-    return dm.run(db, sender, make, TODAY, env=env, admin_email=admin, send=send, is_trading_day=lambda d: trading, log=lambda *a: None)
+def go(db, sender, env=RELEASE, send=True, trading=True, admin="admin@example.com", make=fake_report, logs=None):
+    return dm.run(db, sender, make, TODAY, env=env, admin_email=admin, send=send, is_trading_day=lambda d: trading,
+                  log=(logs.append if logs is not None else (lambda *a: None)))
 
 
 def kst(y, mo, d, h, mi=0):
@@ -326,6 +337,17 @@ class RunTests(unittest.TestCase):
         self.assertEqual([m["to"] for m in s.sent], ["two@example.com"])
         self.assertEqual((out["sent"], out["skipped"]), (1, 1))
 
+    def test_skip_reason_is_logged_with_the_pick_date_and_count(self):
+        """이미 받은 날짜를 다시 도는 실행(예: 2026-12-09 07:52)은 로그만 보고 이유를 알 수 있어야 한다."""
+        t = base_tables(member_daily_mail_log=[{"user_id": "u1", "send_date": TODAY, "status": "sent"},
+                                               {"user_id": "u2", "send_date": TODAY, "status": "sent"}])
+        db, s, logs = FakeDb(t, EMAILS), Capture(), []
+        out = go(db, s, logs=logs)
+        self.assertEqual((out["sent"], out["skipped"], out["composed"]), (0, 2, 0))
+        self.assertIn(f"[기준일] {TODAY}", logs)
+        self.assertIn(f"[건너뜀] {TODAY} 발송 기록이 이미 있어 2명 건너뜀", logs)
+        self.assertNotIn("example.com", "\n".join(logs))          # 공개 로그에 주소는 남기지 않는다
+
     def test_error_status_is_retried_but_sent_is_not(self):
         t = base_tables(member_daily_mail_log=[{"user_id": "u1", "send_date": TODAY, "status": "error"}])
         db, s = FakeDb(t, EMAILS), Capture()
@@ -349,6 +371,26 @@ class RunTests(unittest.TestCase):
         old = [pick_row(1, pick_date="2026-11-02")]
         db, s = FakeDb(base_tables(member_daily_picks=old), EMAILS), Capture()
         self.assertEqual(go(db, s)["status"], "no_data")
+
+    def test_missing_picks_alert_names_the_latest_published_date(self):
+        """자료 없음 알림이 '장 마감 전'인지 'PC 미게시'인지 가릴 수 있게 최근 게시 기준일과 그 날짜 발송 건수를 붙인다."""
+        t = base_tables(member_daily_picks=[pick_row(1, pick_date="2026-11-02")],
+                        member_daily_mail_log=[{"user_id": "u1", "send_date": "2026-11-02", "status": "sent"}])
+        db, s, logs = FakeDb(t, EMAILS), Capture(), []
+        out = go(db, s, logs=logs)
+        self.assertEqual(out["status"], "no_data")
+        admin = s.sent[0]["text"]
+        self.assertIn(f"기준일 {TODAY}", admin)
+        self.assertIn("최근 게시 기준일은 2026-11-02", admin)
+        self.assertIn("발송 기록 1건", admin)
+        self.assertTrue(any("최근 게시 기준일은 2026-11-02" in l for l in logs))
+        self.assertNotIn("example.com", admin)
+
+    def test_missing_picks_with_nothing_published_says_so(self):
+        db, s = FakeDb(base_tables(member_daily_picks=[]), EMAILS), Capture()
+        out = go(db, s)
+        self.assertEqual(out["status"], "no_data")
+        self.assertIn("게시된 기준일 자료가 아직 없습니다", s.sent[0]["text"])
 
     def test_one_failure_does_not_stop_the_others_and_is_logged_and_alerted(self):
         db, s = FakeDb(base_tables(), EMAILS), Capture(fail_for=["one@example.com"])
