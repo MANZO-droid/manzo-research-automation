@@ -108,7 +108,9 @@ def fetch_top_gainers(market: str, top_n: int = 40) -> list[dict]:
     out = []
     for item in data.get("pred_pre_flu_rt_upper", []):
         ticker = _clean_ticker(item.get("stk_cd", ""))
-        if not (len(ticker) == 6 and ticker.isdigit()):
+        # 2026-12-29: collect_gainers.fetch_top_gainers()와 같은 이유로 숫자 전용
+        # 제한을 풀었다(신규상장 등 숫자+영문 혼합 코드가 통째로 빠지는 문제).
+        if len(ticker) != 6:
             continue
         try:
             close = abs(int(item["cur_prc"]))
@@ -137,7 +139,9 @@ def fetch_volume_stocks(top_n: int = 10) -> list[dict]:
         data = _call("ka10032", {"mrkt_tp": mrkt_tp, "mang_stk_incls": "0", "stex_tp": "3"})
         for item in data.get("trde_prica_upper", []):
             ticker = _clean_ticker(item.get("stk_cd", ""))
-            if not (len(ticker) == 6 and ticker.isdigit()):
+            # 2026-12-29: 위 fetch_top_gainers와 같은 이유로 숫자 전용 제한을 풀었다
+            # (collect_gainers.fetch_volume_stocks가 병합 후 classify_excluded로 다시 거른다).
+            if len(ticker) != 6:
                 continue
             try:
                 close = abs(int(item["cur_prc"]))

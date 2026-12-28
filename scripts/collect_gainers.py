@@ -210,13 +210,26 @@ def classify_excluded(ticker: str, name: str, base_dd: str | None = None) -> str
     """Top10에서 제외해야 하면 사유 문자열, 포함해도 되면 None을 반환한다.
 
     확인된 사실: ETN은 상품명에 항상 "ETN"이 포함되고, 우선주는 종목명이
-    (숫자)우(B)로 끝나는 KRX 표기 관례를 따른다(예: 진흥기업2우B). ETF는
-    브랜드명(KODEX/TIGER 등)만으로 이름에서 판별할 수 없어 네이버 ETF
-    목록 API로 종목코드를 직접 대조한다. 관리종목은 KIND 관리종목 현황
-    화면(_get_admin_issue_tickers, 종목명 기준)으로 판별한다. 리츠는 종목명이
-    항상 "리츠"로 끝나는 KRX 표기 관례로 판별한다(예: 마스턴프리미어리츠,
+    (숫자)우(B)로 끝나는 KRX 표기 관례를 따른다(예: 진흥기업2우B, 전환우선주는
+    끝에 "(전환)"이 더 붙기도 하고(CJ4우(전환)), 재발행분은 우B/우C처럼 알파벳이
+    붙는다(아모레퍼시픽홀딩스3우C) - 2026-12-29 정규식을 \\d*우(\\(...\\))?[A-Z]?$로
+    넓혀 모두 포괄). 스팩(기업인수목적회사)은 이름에 "스팩" 또는 "기업인수목적"이
+    들어간다(엔에이치스팩32호, 에스케이증권제14호기업인수목적 - 2026-12-29 추가,
+    그 전까지는 스팩의 KRX 코드가 숫자+영문 혼합이라 다른 이유로 우연히 걸러지고
+    있었을 뿐 이 함수가 직접 판별하지는 않았다). ETF는 브랜드명(KODEX/TIGER 등)만으로
+    이름에서 판별할 수 없어 네이버 ETF 목록 API로 종목코드를 직접 대조한다. 관리종목은
+    KIND 관리종목 현황 화면(_get_admin_issue_tickers, 종목명 기준)으로 판별한다.
+    리츠는 종목명이 항상 "리츠"로 끝나는 KRX 표기 관례로 판별한다(예: 마스턴프리미어리츠,
     SK리츠 - 2026-08-04 추가, 재무정보 표(기업실적분석)가 없어 데이터가 항상
     비는 문제가 있어 회장님이 제외 요청).
+
+    주의(2026-12-29): 코스닥 신규상장·코넥스 이전상장 종목 중 일부는 KRX가
+    6자리 숫자가 아닌 숫자+영문 혼합 코드(예: 0158J0 "제논")를 부여한다.
+    fetch_top_gainers()가 예전엔 `ticker.isdigit()`로 이런 코드를 통째로
+    걸러내던 바람에, 정상적인 신규상장 보통주가 상승률이 높아도 Top10에서
+    조용히 빠지는 문제가 있었다(회장님이 "제논" 사례로 발견). 그 필터를
+    6자 길이 확인으로 완화했으므로, 이 함수가 ETF/우선주/스팩/리츠/관리종목을
+    이름 기준으로 정확히 잡아내는 것이 더 중요해졌다 - ticker 형식에 기대지 말 것.
 
     base_dd(YYYYMMDD)를 주면 그 날짜 기준으로 조회하고(백필용), 생략하면
     오늘(KST) 기준 - 매일 자동 실행은 실행 당일 상태만 알면 되므로 충분하다.
@@ -225,7 +238,9 @@ def classify_excluded(ticker: str, name: str, base_dd: str | None = None) -> str
         return "ETN"
     if ticker in _get_etf_tickers():
         return "ETF"
-    if re.search(r"\d?우(B)?$", name):
+    if "스팩" in name or "기업인수목적" in name:
+        return "스팩"
+    if re.search(r"\d*우(\([^)]*\))?[A-Z]?$", name):
         return "우선주"
     if name.endswith("리츠"):
         return "리츠"
@@ -282,7 +297,11 @@ def fetch_top_gainers(market: str, top_n: int = 40) -> list[dict]:
                 break
             for item in items:
                 ticker = item.get("itemCode", "")
-                if not (len(ticker) == 6 and ticker.isdigit()):
+                # 2026-12-29: 코스닥 신규상장 등은 KRX가 숫자+영문 혼합 코드를
+                # 줄 때가 있다(예: 0158J0 "제논"). isdigit()을 요구하면 이런
+                # 정상 보통주가 통째로 빠진다 - 길이만 확인한다(ETF/우선주/
+                # 스팩/리츠 등은 classify_excluded가 이름 기준으로 따로 거른다).
+                if len(ticker) != 6:
                     continue
                 try:
                     close = int(item["closePriceRaw"])
@@ -394,7 +413,8 @@ def fetch_krx_bydd_all(base_dd: str, market: str) -> list[dict]:
             # (종목기본정보 API의 ISU_CD와 달리 12자리 ISIN이 아님 - 2026-09-29
             # 직접 확인, 950260/인제니아로 검증됨).
             ticker = row["ISU_CD"]
-            if not (len(ticker) == 6 and ticker.isdigit()):
+            # 2026-12-29: 위 fetch_top_gainers와 같은 이유로 숫자 전용 제한을 풀었다.
+            if len(ticker) != 6:
                 continue
             out.append({
                 "ticker": ticker,
@@ -1552,7 +1572,9 @@ def fetch_volume_stocks(date_str: str) -> list[dict]:
         r.raise_for_status()
         for item in r.json():
             ticker = item.get("itemcode", "")
-            if not (len(ticker) == 6 and ticker.isdigit()):
+            # 2026-12-29: collect_gainers.fetch_top_gainers()와 같은 이유로 숫자 전용
+            # 제한을 풀었다(신규상장 등 숫자+영문 혼합 코드가 통째로 빠지는 문제).
+            if len(ticker) != 6:
                 continue
             try:
                 close = int(item["nowPrice"])
@@ -1583,8 +1605,24 @@ def fetch_volume_stocks(date_str: str) -> list[dict]:
         for s in stocks:
             s["naverUrl"] = f"https://finance.naver.com/item/main.naver?code={s['ticker']}"
 
-    # 거래대금 내림차순 상위 10개
-    top10 = sorted(stocks, key=lambda x: x["tradeAmount"], reverse=True)[:10]
+    # 거래대금 내림차순 정렬, 상위 10개(ETF/ETN/우선주/스팩/리츠/관리종목 제외 -
+    # get_daily_top10과 같은 classify_excluded 기준을 적용한다. 2026-12-29 추가:
+    # 그 전까지 이 랭킹에는 티커 형식 필터 말고는 아무 제외 기준이 없었다.)
+    seen = set()
+    top10 = []
+    for s in sorted(stocks, key=lambda x: x["tradeAmount"], reverse=True):
+        if s["ticker"] in seen:
+            continue
+        seen.add(s["ticker"])
+        reason = classify_excluded(s["ticker"], s["name"], base_dd=date_str.replace("-", ""))
+        if reason:
+            print(f"  [제외] {s['name']} ({s['ticker']}) - {reason}")
+            continue
+        top10.append(s)
+        if len(top10) >= 10:
+            break
+    if len(top10) < 10:
+        print(f"  [경고] 제외 처리 후 {len(top10)}개만 확보됨 (10개 미달)")
 
     prev = fetch_prev_volume_stocks(date_str)
     for i, s in enumerate(top10, 1):
