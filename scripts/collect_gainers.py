@@ -91,6 +91,61 @@ _ADMIN_ISSUE_CACHE: dict[str, dict] = {}  # base_dd(YYYYMMDD) -> {name: reason}
 _ADMIN_ISSUE_LIST_CACHE: list[dict] | None = None  # KIND 관리종목 현황 원본 목록(이름 기준)
 
 
+_ADMIN_ISSUE_PAGE_SIZE = 100
+_ADMIN_ISSUE_MAX_PAGES = 30  # 무한 반복 방지(3,000건)
+_ADMIN_ISSUE_RETRY_WAITS = (5, 15, 45)  # 초
+
+
+def _request_admin_issue_list() -> tuple[list[dict], str]:
+    """KIND 목록을 처음부터 끝까지 한 번 읽는다. (목록, 문제 설명)을 돌려주며, 정상이면 설명은 ""."""
+    result: list = []
+    seen: set = set()
+    total = None
+    status = None
+    body = ""
+    page = 0
+    for page in range(1, _ADMIN_ISSUE_MAX_PAGES + 1):
+        data = {
+            "method": "searchAdminIssueSub", "currentPageSize": str(_ADMIN_ISSUE_PAGE_SIZE),
+            "pageIndex": str(page), "orderMode": "1", "orderStat": "D", "searchMode": "1",
+            "searchCodeType": "", "searchCorpName": "", "forward": "adminissue_sub",
+            "paxreq": "", "outsvcno": "", "marketType": "", "repIsuSrtCd": "",
+        }
+        try:
+            r = requests.post(
+                "https://kind.krx.co.kr/investwarn/adminissue.do",
+                data=data, headers=HEADERS, timeout=20,
+            )
+        except Exception as e:
+            return result, f"{page}쪽 접속 오류: {type(e).__name__}: {e}"
+        status, body = r.status_code, r.text
+        rows = re.findall(
+            r'<tr>\s*<td class="first">(.*?)</td>\s*<td class="txc">(.*?)</td>\s*<td>(.*?)</td>\s*</tr>',
+            body, re.S,
+        )
+        m = re.search(r"전체\s*<em>\s*([\d,]+)\s*</em>\s*건", body)
+        if m:
+            total = int(m.group(1).replace(",", ""))
+        new = 0
+        for name_html, date, reason in rows:
+            name = html.unescape(re.sub(r"<[^>]+>", "", name_html)).strip()
+            item = {"name": name, "date": date.strip(), "reason": reason.strip()}
+            key = (item["name"], item["date"], item["reason"])
+            if key not in seen:  # KIND는 끝 쪽을 넘기면 마지막 쪽을 반복한다
+                seen.add(key)
+                result.append(item)
+                new += 1
+        if len(rows) < _ADMIN_ISSUE_PAGE_SIZE or not new:
+            break
+
+    # 50건 미만이면 의심(정상 응답은 항상 100건 이상). 전체 건수보다 적으면 중간 쪽이 빠진 것.
+    if len(result) >= 50 and (total is None or len(result) >= total):
+        return result, ""
+    snippet = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", body)).strip()[:200]
+    return result, (f"{page}쪽까지 {len(result)}건(전체 표시 {total}) - 상태 {status}, "
+                    f"응답 길이 {len(body)}, 본문 앞부분: {snippet!r}")
+
+
 def _fetch_admin_issue_list() -> list[dict]:
     """KIND(kind.krx.co.kr) 관리종목 현황 조회 화면에서 전체 목록을 가져온다.
     [{"name": 종목명, "date": "YYYY-MM-DD"(지정일), "reason": 지정사유}, ...].
@@ -103,8 +158,11 @@ def _fetch_admin_issue_list() -> list[dict]:
     현황 화면(POST adminissue.do, method=searchAdminIssueSub)이 실제 지정
     현황을 준다는 걸 확인해 이걸로 교체 - 이 화면은 종목코드가 아니라
     종목명만 주므로 이름으로 대조한다(관리종목은 사실상 다 보통주라 이름
-    충돌 위험은 낮음). 페이지당 100건씩 최대 2페이지(전체 200건 한도)로
-    충분히 커버된다(2026-08-30 기준 전체 167건).
+    충돌 위험은 낮음).
+
+    2026-12-31 수정: 기존엔 100건씩 2쪽(200건)만 읽어, 220건이 되자 지정일이 오래된
+    20건이 걸러지지 않았다. 지금은 화면의 "전체 N건"만큼 끝까지 읽는다. 다 못 읽으면
+    재시도하고, 그래도 안 되면 진단을 로그에 남긴 뒤 저장해둔 목록을 쓴다.
 
     ⚠ 이 화면은 "현재" 지정된 종목만 보여준다 - 과거 특정 날짜엔 관리종목
     이었다가 지금은 해제된 종목은 여기 안 잡힌다(기존 방식도 같은 한계였음).
@@ -112,30 +170,14 @@ def _fetch_admin_issue_list() -> list[dict]:
     global _ADMIN_ISSUE_LIST_CACHE
     if _ADMIN_ISSUE_LIST_CACHE is not None:
         return _ADMIN_ISSUE_LIST_CACHE
-    result: list = []
-    try:
-        for page in (1, 2):
-            data = {
-                "method": "searchAdminIssueSub", "currentPageSize": "100", "pageIndex": str(page),
-                "orderMode": "1", "orderStat": "D", "searchMode": "1", "searchCodeType": "",
-                "searchCorpName": "", "forward": "adminissue_sub", "paxreq": "", "outsvcno": "",
-                "marketType": "", "repIsuSrtCd": "",
-            }
-            r = requests.post(
-                "https://kind.krx.co.kr/investwarn/adminissue.do",
-                data=data, headers=HEADERS, timeout=20,
-            )
-            rows = re.findall(
-                r'<tr>\s*<td class="first">(.*?)</td>\s*<td class="txc">(.*?)</td>\s*<td>(.*?)</td>\s*</tr>',
-                r.text, re.S,
-            )
-            if not rows:
-                break
-            for name_html, date, reason in rows:
-                name = html.unescape(re.sub(r"<[^>]+>", "", name_html)).strip()
-                result.append({"name": name, "date": date.strip(), "reason": reason.strip()})
-    except Exception as e:
-        print(f"  [관리종목 목록 조회 오류] {e}")
+
+    result, problem = _request_admin_issue_list()
+    for wait in _ADMIN_ISSUE_RETRY_WAITS:
+        if not problem:
+            break
+        print(f"  [관리종목 목록 재시도] {wait}초 뒤 - {problem}")
+        time.sleep(wait)
+        result, problem = _request_admin_issue_list()
 
     # 2026-09-29 추가: KIND 접속 자체가 막히거나(네트워크·차단) 페이지 구조가 또
     # 바뀌면 result가 빈 리스트가 되는데, 그걸 그대로 쓰면 "관리종목 없음"으로
@@ -143,9 +185,10 @@ def _fetch_admin_issue_list() -> list[dict]:
     # GitHub Actions는 매번 새 컨테이너라 로컬 캐시가 못 버티므로, Supabase에
     # 마지막 성공 목록을 저장해두고 실패 시 그걸로 대체한다(값을 지어내지
     # 않고, "며칠 전 목록"이라는 걸 로그로 명확히 남긴다).
-    if len(result) >= 50:  # 정상 응답이면 항상 100건 이상 나온다 - 50 미만이면 의심
+    if not problem:
         _save_admin_issue_cache(result)
     else:
+        print(f"  [관리종목 목록 조회 오류] {problem}")
         cached, fetched_at = _load_admin_issue_cache()
         if cached:
             print(f"  [관리종목 목록 대체] KIND 조회 실패 - {fetched_at} 캐시({len(cached)}건)로 대체합니다")
@@ -162,13 +205,14 @@ def _save_admin_issue_cache(data: list[dict]):
     if not url or not key:
         return
     try:
-        requests.post(
+        r = requests.post(
             f"{url}/rest/v1/admin_issue_cache?on_conflict=id",
             headers={"apikey": key, "Authorization": f"Bearer {key}", "Content-Type": "application/json",
                      "Prefer": "resolution=merge-duplicates,return=minimal"},
             json=[{"id": 1, "data": data, "fetched_at": datetime.now(KST).isoformat()}],
             timeout=15,
         )
+        r.raise_for_status()
     except Exception as e:
         print(f"  [관리종목 캐시 저장 오류] {e}")
 

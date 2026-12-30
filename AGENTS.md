@@ -37,3 +37,6 @@
 11. 확정된 규칙은 [reference/policies/confirmed-rules.md](reference/policies/confirmed-rules.md), 아직 확정 전인 질문·후보는 [.automation/intake.json](.automation/intake.json)의 `open_questions`에 있습니다. `design/roadmap.yaml`의 `stages` 순서(design → prepare → first_run → verify → operate)를 따릅니다.
 
 전체 안내는 [README.md](README.md)를 확인하세요.
+
+- 2026-12-31 (AI, 조사만·코드 무수정): collect_gainers.py _fetch_admin_issue_list 는 100건×2쪽=200건 상한인데 KIND 관리종목은 220건이라 지정일이 오래된 20건이 걸러지지 않음. GitHub 실행의 KIND 실패는 예외 없이 행 0건 수준(상태코드·본문 미기록이라 원인 미확정).
+- 2026-12-31 (AI): 위 결함 수정(collect_gainers.py — 전체 건수까지 읽기, 5·15·45초 재시도, 실패 진단 로그, 저장 실패 로그). 시나리오 8종·기존 테스트 134 통과. admin_issue_cache 200→220 갱신. daily_gainers·volume_stocks(07-02~12-30)에 지정 후 게재 0행.
